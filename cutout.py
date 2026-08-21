@@ -24,12 +24,23 @@ def parse_key(s):
     return np.array([int(s[i:i + 2], 16) for i in (0, 2, 4)], np.float32)
 
 
-def detect_key(rgb):
-    """從四角各取 8x8 中位數當背景色。生圖模型不會給你精準的 #00FF00。"""
+def detect_plate(rgb):
+    """從四角判斷用的是綠幕還是洋紅幕，回 ("green"|"magenta"|None, 取樣色)。
+
+    保守路線：只認這兩支。白底、照片背景、其他色一律回 None 讓上層擋下來，
+    不要猜一個顏色硬 key，那會靜默吃掉主體。要用第三色請明確傳 --key #RRGGBB。
+    """
     h, w = rgb.shape[:2]
     n = max(2, min(8, h // 4, w // 4))
     patches = [rgb[:n, :n], rgb[:n, -n:], rgb[-n:, :n], rgb[-n:, -n:]]
-    return np.median(np.concatenate([p.reshape(-1, 3) for p in patches]), axis=0)
+    px = np.concatenate([p.reshape(-1, 3) for p in patches])
+    r, g, b = np.mean(px, axis=0)
+    sampled = np.median(px, axis=0)              # 取中位數當實際 key 色,模型不會給你精準的 #00FF00
+    if (g - max(r, b)) / 255 > 0.25:
+        return "green", sampled
+    if (min(r, b) - g) / 255 > 0.25:
+        return "magenta", sampled
+    return None, sampled
 
 
 def edge_band(alpha, px):
@@ -65,7 +76,16 @@ def key_out(path, out, key="auto", fuzz=12.0, feather=0.6, erode=0, band=2):
     im = Image.open(path).convert("RGBA")
     a = np.array(im, np.float32)
     rgb = a[..., :3]
-    k = detect_key(rgb) if key == "auto" else parse_key(key)
+    if key == "auto":
+        plate, k = detect_plate(rgb)
+        if plate is None:
+            hexed = "#" + "".join(f"{int(round(v)):02X}" for v in k)
+            raise SystemExit(
+                f"四角背景色 {hexed} 看起來不是綠幕或洋紅幕，去背很可能失敗。\n"
+                "改用綠幕或洋紅幕重生一次，或確定要硬做的話明確指定 --key #RRGGBB。"
+            )
+    else:
+        k = parse_key(key)
 
     near = np.max(np.abs(rgb - k), axis=-1) <= fuzz * 2.55
     # 從邊界 flood-fill,不是刪掉所有相符像素:眼白、瞳孔反光、同色小物才留得住
@@ -93,6 +113,39 @@ def despill_only(path, out, key, band=2):
     return out
 
 
+def background_not_removed(a):
+    """背景沒去乾淨的兩種特徵(LINE 第一大退件原因)。移植自 line-sticker-studio。
+
+    a. 整張沒有任何透明像素
+    b. 不透明區的外接框周邊幾乎全不透明、且顏色平得像一張卡片,
+       代表白底或照片底這種 chroma 咬不動的背景原封不動留著。
+       只檢查「是否全不透明」不夠:補邊的 padding 填了 key 色,
+       所以連白底圖去背後也會有透明的邊條。
+    """
+    # ponytail: 主體本身就是矩形(招牌、卡片、UI 截圖)會誤判成特徵 b。
+    # 真的要做方形主體時忽略這欄,改看四角與殘留色邊。
+    alpha = a[..., 3]
+    if not (alpha < 255).any():
+        return True, "整張沒有任何透明像素"
+    ys, xs = np.nonzero(alpha > 32)
+    if len(ys) == 0:
+        return False, ""
+    y0, y1, x0, x1 = ys.min(), ys.max(), xs.min(), xs.max()
+    idx = ([(y0, x) for x in range(x0, x1 + 1)] + [(y1, x) for x in range(x0, x1 + 1)]
+           + [(y, x0) for y in range(y0 + 1, y1)] + [(y, x1) for y in range(y0 + 1, y1)])
+    if not idx:
+        return False, ""
+    yy = np.array([p[0] for p in idx]); xx = np.array([p[1] for p in idx])
+    op = alpha[yy, xx] > 32
+    if op.mean() < 0.85:
+        return False, ""
+    cols = a[yy[op], xx[op], :3]
+    dev = float(np.abs(cols - cols.mean(axis=0)).mean())
+    if dev < 18:
+        return True, f"不透明區外框像一張純色卡片(色偏差 {dev:.1f} < 18)"
+    return False, ""
+
+
 def check(path, key=None, plate="magenta", band=2):
     a = np.array(Image.open(path).convert("RGBA"), np.float32)
     alpha = a[..., 3]
@@ -106,6 +159,8 @@ def check(path, key=None, plate="magenta", band=2):
         "不透明 px": int((alpha == 255).sum()),
         "不透明佔比": round(float((alpha == 255).sum()) / total, 4),
     }
+    bad, why = background_not_removed(a)
+    rep["背景沒去乾淨"] = why if bad else False
     if key:
         k = parse_key(key)
         ki = [i for i in range(3) if k[i] > 128]
@@ -122,10 +177,12 @@ def check(path, key=None, plate="magenta", band=2):
 
 
 def demo():
-    # 綠幕上:紅色主體 + 主體內一顆綠點(眼白替身,不可被吃掉)
+    # 綠幕上:圓形主體(方形會被「純色卡片」特徵誤判) + 內嵌一顆綠點(眼白替身,不可被吃掉)
     img = np.zeros((60, 60, 3), np.uint8)
     img[:] = (0, 255, 0)
-    img[15:45, 15:45] = (200, 40, 40)
+    yy, xx = np.mgrid[0:60, 0:60]
+    disc = (yy - 30) ** 2 + (xx - 30) ** 2 <= 15 ** 2
+    img[disc] = (200, 40, 40)
     img[28:32, 28:32] = (0, 255, 0)
     Image.fromarray(img).save("/tmp/_cut_in.png")
     key_out("/tmp/_cut_in.png", "/tmp/_cut_out.png", key="auto", feather=0, band=2)
@@ -149,7 +206,21 @@ def demo():
 
     rep = check("/tmp/_cut_out.png", key="green")
     assert rep["四角全透明"] and rep["殘留色邊 px"] == 0, rep
-    assert rep["不透明 px"] == 30 * 30, rep
+    assert rep["不透明 px"] == int(disc.sum()), rep
+    assert rep["背景沒去乾淨"] is False, rep
+
+    # 白底來源:auto 必須擋下來,而非猜一個顏色硬 key
+    white = np.full((60, 60, 3), 250, np.uint8)
+    white[15:45, 15:45] = (200, 40, 40)
+    Image.fromarray(white).save("/tmp/_cut_white.png")
+    try:
+        key_out("/tmp/_cut_white.png", "/tmp/_cut_white_out.png")
+        raise AssertionError("白底應被擋下")
+    except SystemExit as e:
+        assert "不是綠幕或洋紅幕" in str(e), e
+    # 沒去背的白底卡片,check 要認出來
+    Image.fromarray(white).convert("RGBA").save("/tmp/_cut_card.png")
+    assert check("/tmp/_cut_card.png")["背景沒去乾淨"], "沒去背的卡片沒被抓到"
     print("demo ok", rep)
 
 
