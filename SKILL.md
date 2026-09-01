@@ -66,6 +66,21 @@ python3 cutout.py check cutout.png --key green
 
 ## 放大與縮圖
 
+**縮放一定要在 premultiplied alpha 下做。** 去背之後，透明像素的 RGB 還是那支底色，
+直接 LANCZOS 縮放會把那些底色混回邊緣。實測：單張 key 完只有 0.07% 殘留色邊，
+縮放並貼進統一畫布之後變成 2 到 5%，而且每一張都中。
+
+```python
+a = np.asarray(im, np.float32); al = a[..., 3:4] / 255.0
+pre = np.concatenate([a[..., :3] * al, a[..., 3:4]], -1)      # 先乘上 alpha
+r = np.asarray(Image.fromarray(pre.round().astype(np.uint8), "RGBA")
+               .resize((w, h), Image.LANCZOS), np.float32)
+al2 = np.clip(r[..., 3:4] / 255.0, 1e-4, 1.0)
+rgb = np.clip(r[..., :3] / al2, 0, 255)                        # 再除回來
+```
+
+這一步做完再 despill，殘留色邊回到 0.1 到 0.5%。
+
 **每一次重採樣之後都要再 despill 一次。** ESRGAN 放大、Lanczos 縮圖、unsharp 都會在邊緣製造新的通道 overshoot，綠會長回來。順序永遠是「先去綠 → 放大 → 再去綠」，縮圖後再一次：
 
 ```bash
