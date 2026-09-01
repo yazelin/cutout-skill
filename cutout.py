@@ -72,7 +72,8 @@ def despill(rgb, key, band):
     return out
 
 
-def key_out(path, out, key="auto", fuzz=12.0, feather=0.6, erode=0, band=2):
+def key_out(path, out, key="auto", fuzz=12.0, feather=0.6, erode=0, band=2,
+            hard=0.25, soft=0.05, min_key=50, max_other=110, dominance=1.7, keep_hole=0.002):
     im = Image.open(path).convert("RGBA")
     a = np.array(im, np.float32)
     rgb = a[..., :3]
@@ -87,20 +88,44 @@ def key_out(path, out, key="auto", fuzz=12.0, feather=0.6, erode=0, band=2):
     else:
         k = parse_key(key)
 
-    near = np.max(np.abs(rgb - k), axis=-1) <= fuzz * 2.55
-    # 從邊界 flood-fill,不是刪掉所有相符像素:眼白、瞳孔反光、同色小物才留得住
-    lab, n = ndimage.label(near)
-    border = set(np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))) - {0}
-    bg = np.isin(lab, list(border)) if border else np.zeros(lab.shape, bool)
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    if k[1] > max(k[0], k[2]):                      # 綠幕
+        score = (g - np.maximum(r, b)) / 255.0
+        pure = ((g >= min_key) & (r <= max_other) & (b <= max_other) &
+                (g >= r * dominance) & (g >= b * dominance))
+        dominant = (g > r) & (g > b)
+    else:                                           # 洋紅幕
+        score = (np.minimum(r, b) - g) / 255.0
+        pure = ((np.minimum(r, b) >= min_key) & (g <= max_other) &
+                (r >= g * dominance) & (b >= g * dominance))
+        dominant = (r > g) & (b > g)
 
-    alpha = np.where(bg, 0.0, 255.0)
+    # soft 到 hard 之間走線性斜坡,柔邊是從這裡來的。
+    # 舊版用 flood-fill + 收硬,出來是二值 alpha(半透明像素 0 個),髮絲與刀鋒全是鋸齒。
+    ramp = np.clip(255.0 * (hard - score) / max(1e-2, hard - soft), 0, 255)
+    alpha = np.where(pure & (score > hard), 0.0,
+            np.where(pure & (score > soft), ramp, 255.0))
+
+    # 全域門檻會把主體內部同色的小東西(眼白、瞳孔反光、配件)一起挖掉,
+    # 所以再用連通區域把「不連到畫面邊界而且夠小」的洞補回不透明。
+    keyed = alpha < 255
+    lab, n = ndimage.label(keyed)
+    if n:
+        border = set(np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))) - {0}
+        sizes = ndimage.sum(keyed, lab, range(1, n + 1))
+        limit = max(keep_hole * lab.size, 256)   # 小圖也要護得住眼白
+        restore = [i + 1 for i in range(n) if i + 1 not in border and sizes[i] < limit]
+        if restore:
+            alpha = np.where(np.isin(lab, restore), 255.0, alpha)
+
     if erode:
         alpha = np.where(ndimage.binary_erosion(alpha > 0, iterations=erode), alpha, 0.0)
-    if feather:
-        alpha = ndimage.gaussian_filter(alpha, feather)
-        alpha = np.clip((alpha / 255.0 - 0.45) / 0.10, 0, 1) * 255.0  # 羽化後把邊再收硬
 
-    a[..., :3] = despill(rgb, k, edge_band(alpha, band))
+    # despill 的範圍是「斜坡碰到的像素」(半透明的那些)再往內 band 格,並且限定 key 色偏強。
+    # 舊版只取二值輪廓往內 2px,鑲邊落在環帶外面所以修不到(實測佔輪廓 4 到 7%);
+    # 但也不能整張套用,主體本來就該是那個顏色的東西(玉墜、綠色圖案)會被洗成灰。
+    fringe = (((alpha > 0) & (alpha < 255)) | edge_band(alpha, band)) & dominant
+    a[..., :3] = despill(rgb, k, fringe)
     a[..., 3] = alpha
     Image.fromarray(a.round().astype(np.uint8), "RGBA").save(out)
     return out
