@@ -114,7 +114,13 @@ def key_out(path, out, key="auto", fuzz=12.0, feather=0.6, erode=0, band=2,
         border = set(np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))) - {0}
         sizes = ndimage.sum(keyed, lab, range(1, n + 1))
         limit = max(keep_hole * lab.size, 256)   # 小圖也要護得住眼白
-        restore = [i + 1 for i in range(n) if i + 1 not in border and sizes[i] < limit]
+        # 補回不透明是為了保住眼白、瞳孔反光這種被主體包住的同色小物。
+        # 但主體縫隙間露出來的一小塊背景也符合「不連邊界又夠小」,補回去就變成
+        # 一塊沒去乾淨的色斑(實測:披風縫隙 1647 px 的純綠被留下來)。
+        # 所以補之前先看它的顏色:夠純的 key 色就不補,不管多小。
+        mean = ndimage.mean(score, lab, range(1, n + 1))
+        restore = [i + 1 for i in range(n)
+                   if i + 1 not in border and sizes[i] < limit and mean[i] < hard]
         if restore:
             alpha = np.where(np.isin(lab, restore), 255.0, alpha)
 
@@ -208,13 +214,23 @@ def demo():
     yy, xx = np.mgrid[0:60, 0:60]
     disc = (yy - 30) ** 2 + (xx - 30) ** 2 <= 15 ** 2
     img[disc] = (200, 40, 40)
-    img[28:32, 28:32] = (0, 255, 0)
+    img[28:32, 28:32] = (255, 255, 255)      # 眼白替身:被主體包住,而且不是 key 色
     Image.fromarray(img).save("/tmp/_cut_in.png")
     key_out("/tmp/_cut_in.png", "/tmp/_cut_out.png", key="auto", feather=0, band=2)
     a = np.array(Image.open("/tmp/_cut_out.png"))
     assert a[0, 0, 3] == 0 and a[-1, -1, 3] == 0, "四角應全透明"
-    assert a[30, 30, 3] == 255, "主體內的同色小塊被吃掉了(flood-fill 沒生效)"
-    assert tuple(a[30, 30, :3]) == (0, 255, 0), "邊帶以外不該動到顏色"
+    assert a[30, 30, 3] == 255, "主體內被包住的小塊被吃掉了(連通區域保護沒生效)"
+    assert tuple(a[30, 30, :3]) == (255, 255, 255), "邊帶以外不該動到顏色"
+
+    # 被主體包住、但顏色就是 key 色的區塊,是縫隙露出來的背景,必須清掉。
+    # 舊版把它當「同色小物」補回不透明,結果披風縫隙留下一塊 1647px 的純綠。
+    img2 = img.copy()
+    img2[40:46, 26:34] = (0, 255, 0)
+    Image.fromarray(img2).save("/tmp/_cut_in2.png")
+    key_out("/tmp/_cut_in2.png", "/tmp/_cut_out2.png", key="auto", feather=0, band=2)
+    a2 = np.array(Image.open("/tmp/_cut_out2.png"))
+    assert a2[43, 30, 3] == 0, "主體縫隙裡的 key 色沒被清掉"
+    assert a2[30, 30, 3] == 255, "清縫隙時把眼白也清掉了"
     assert a[30, 20, 3] == 255 and tuple(a[30, 20, :3]) == (200, 40, 40), "主體中心應原封不動"
 
     # despill 反向對照:綠汙染的邊緣像素修完不得偏青(g>=b 且 r>=g)
