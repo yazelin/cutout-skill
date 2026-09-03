@@ -24,16 +24,21 @@ def parse_key(s):
     return np.array([int(s[i:i + 2], 16) for i in (0, 2, 4)], np.float32)
 
 
+def corner_px(rgb):
+    """四角各取一小塊,攤平成像素清單。判幕別與量幕色分數都用同一批取樣。"""
+    h, w = rgb.shape[:2]
+    n = max(2, min(8, h // 4, w // 4))
+    patches = [rgb[:n, :n], rgb[:n, -n:], rgb[-n:, :n], rgb[-n:, -n:]]
+    return np.concatenate([p.reshape(-1, 3) for p in patches])
+
+
 def detect_plate(rgb):
     """從四角判斷用的是綠幕還是洋紅幕，回 ("green"|"magenta"|None, 取樣色)。
 
     保守路線：只認這兩支。白底、照片背景、其他色一律回 None 讓上層擋下來，
     不要猜一個顏色硬 key，那會靜默吃掉主體。要用第三色請明確傳 --key #RRGGBB。
     """
-    h, w = rgb.shape[:2]
-    n = max(2, min(8, h // 4, w // 4))
-    patches = [rgb[:n, :n], rgb[:n, -n:], rgb[-n:, :n], rgb[-n:, -n:]]
-    px = np.concatenate([p.reshape(-1, 3) for p in patches])
+    px = corner_px(rgb)
     r, g, b = np.mean(px, axis=0)
     sampled = np.median(px, axis=0)              # 取中位數當實際 key 色,模型不會給你精準的 #00FF00
     if (g - max(r, b)) / 255 > 0.25:
@@ -73,7 +78,7 @@ def despill(rgb, key, band):
 
 
 def key_out(path, out, key="auto", fuzz=12.0, feather=0.6, erode=0, band=2,
-            hard=0.25, soft=0.05, min_key=50, max_other=110, dominance=1.7, keep_hole=0.002):
+            keep_thin=0.08, min_key=50, max_other=110, dominance=1.7, keep_hole=0.002):
     im = Image.open(path).convert("RGBA")
     a = np.array(im, np.float32)
     rgb = a[..., :3]
@@ -88,23 +93,53 @@ def key_out(path, out, key="auto", fuzz=12.0, feather=0.6, erode=0, band=2,
     else:
         k = parse_key(key)
 
-    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
-    if k[1] > max(k[0], k[2]):                      # 綠幕
-        score = (g - np.maximum(r, b)) / 255.0
-        pure = ((g >= min_key) & (r <= max_other) & (b <= max_other) &
-                (g >= r * dominance) & (g >= b * dominance))
-        dominant = (g > r) & (g > b)
-    else:                                           # 洋紅幕
-        score = (np.minimum(r, b) - g) / 255.0
-        pure = ((np.minimum(r, b) >= min_key) & (g <= max_other) &
-                (r >= g * dominance) & (b >= g * dominance))
-        dominant = (r > g) & (b > g)
+    # 任何有色度的 key 色都吃得下,不是只有綠與洋紅。
+    # 綠幕的 ki=[g]、oi=[r,b],算出來就是舊版的 (g - max(r,b));
+    # 洋紅幕的 ki=[r,b]、oi=[g],算出來就是舊版的 (min(r,b) - g)。兩者行為一模一樣。
+    # 舊版寫死通道優勢,純藍 (0,0,255) 會掉進洋紅那一支算成 (min(r,b) - g) = 0,
+    # 於是一個像素都不會被去掉,而且不報錯——藍幕圖整張原封不動回來。
+    ki = [i for i in range(3) if k[i] > 128]
+    oi = [i for i in range(3) if i not in ki]
+    if not ki or not oi:
+        hexed = "#" + "".join(f"{int(round(v)):02X}" for v in k)
+        raise SystemExit(
+            f"key 色 {hexed} 沒有色度（黑、白、灰都是），chroma key 抓不到它。\n"
+            "換一支有色度的底色重生一張。真的只有黑白底可用的話，chroma key 不是對的工具，\n"
+            "改用從畫面邊界 flood-fill 的方式,並且注意主體上同樣是黑或白的部位會被一起吃掉。"
+        )
+    hi = np.min(rgb[..., ki], axis=-1)              # key 佔的通道裡最弱的那一支
+    lo = np.max(rgb[..., oi], axis=-1)              # 其餘通道裡最強的那一支
+    score = (hi - lo) / 255.0
+    pure = (hi >= min_key) & (lo <= max_other) & (hi >= lo * dominance)
+    dominant = hi > lo
 
-    # soft 到 hard 之間走線性斜坡,柔邊是從這裡來的。
-    # 舊版用 flood-fill + 收硬,出來是二值 alpha(半透明像素 0 個),髮絲與刀鋒全是鋸齒。
-    ramp = np.clip(255.0 * (hard - score) / max(1e-2, hard - soft), 0, 255)
-    alpha = np.where(pure & (score > hard), 0.0,
-            np.where(pure & (score > soft), ramp, 255.0))
+    # alpha 是覆蓋率,用解的不是用猜的。
+    # 像素 p = α·F + (1-α)·K,hi 與 lo 都對 α 線性,所以 score 也對 α 線性:
+    # α=1 時 score 是主體自己的分數(非 key 色的主體 <= 0),α=0 時 score 等於純幕的分數 sp。
+    # 取 score_F=0 當基準,就得到 α = 1 - score/sp。
+    # 實測:深髮 (30,30,30) 混綠幕,score 剛好等於 1-α,反推回來就是 α 本身。
+    #
+    # 舊版的斜坡只開在 soft=0.05 到 hard=0.25 之間,而純綠幕的分數是 1.0,
+    # 於是半透明的髮絲(混一半綠,分數約 0.5)一律被判成純背景砍成全透明,
+    # 柔邊全靠事後高斯模糊假裝,模糊救不回已經砍掉的髮絲。
+    sp = float((np.min(k[ki]) - np.max(k[oi])) / 255.0)
+    matte = 255.0 * np.clip(1.0 - score / max(sp, 1e-3), 0.0, 1.0)
+    # key 色沒有佔優的像素就是主體,不要碰它(主體上本來就偏那個色的東西才不會被洗掉)
+    alpha = np.where(dominant, matte, 255.0)
+    # 夠純的幕色一律砍到底,免得大片背景留下一層薄霧。
+    #
+    # 門檻不可以用理想幕色算。detect_plate 取的是四角的中位數,抽到的是最純的那批;
+    # 實際背景因為雜訊與暗角會低一截(實測一張綠底圖:理想 0.867,實際四角 0.749),
+    # 拿理想值當門檻的話整片背景會拿到 9 到 14% 的薄霧,四角就不是全透明了。
+    # 所以門檻取「實際被判為純幕的那些像素」的下緣分位數,再往下讓 keep_thin。
+    # 覆蓋率淡到低於幕色本身的雜訊底線的髮絲救不回來,那是物理上的極限,不是參數問題。
+    cpx = corner_px(rgb)
+    chi = np.min(cpx[:, ki], axis=-1)
+    clo = np.max(cpx[:, oi], axis=-1)
+    # 取最小值不是分位數:四角每一個像素都必須被清成全透明,
+    # 分位數會漏掉最暗的那幾顆,check 的「四角全透明」就會是 False。
+    cut = float(np.min((chi - clo) / 255.0)) - keep_thin
+    alpha = np.where(pure & (score >= cut), 0.0, alpha)
 
     # 全域門檻會把主體內部同色的小東西(眼白、瞳孔反光、配件)一起挖掉,
     # 所以再用連通區域把「不連到畫面邊界而且夠小」的洞補回不透明。
@@ -120,7 +155,7 @@ def key_out(path, out, key="auto", fuzz=12.0, feather=0.6, erode=0, band=2,
         # 所以補之前先看它的顏色:夠純的 key 色就不補,不管多小。
         mean = ndimage.mean(score, lab, range(1, n + 1))
         restore = [i + 1 for i in range(n)
-                   if i + 1 not in border and sizes[i] < limit and mean[i] < hard]
+                   if i + 1 not in border and sizes[i] < limit and mean[i] < sp * 0.5]
         if restore:
             alpha = np.where(np.isin(lab, restore), 255.0, alpha)
 
@@ -244,6 +279,45 @@ def demo():
     # 洋紅幕:粉紅色邊被拉回,主體正紅不該被洗白
     r, g, b = despill(np.array([[(255, 120, 255)]], np.float32), parse_key("magenta"), band)[0, 0]
     assert r < 255 and b < 255 and r == b, (r, g, b)
+
+    # 髮絲:半透明的細絲必須留下來,而且 alpha 要接近它真正的覆蓋率。
+    # 舊版把混了一半幕色的髮絲判成純背景直接砍成 0,柔邊全靠事後模糊假裝。
+    K = np.array([0, 255, 0], np.float32)
+    F = np.array([30, 30, 30], np.float32)          # 深色髮絲
+    hair = np.zeros((20, 60, 3), np.float32)
+    hair[:] = K
+    covs = [0.15, 0.25, 0.5, 0.75, 0.9]
+    for i, c in enumerate(covs):
+        hair[:, 10 + i * 8:12 + i * 8] = c * F + (1 - c) * K
+    Image.fromarray(hair.round().astype(np.uint8)).save("/tmp/_cut_hair.png")
+    key_out("/tmp/_cut_hair.png", "/tmp/_cut_hair_out.png", key="green", feather=0, band=0)
+    ah = np.array(Image.open("/tmp/_cut_hair_out.png"))[..., 3].astype(float) / 255.0
+    for i, c in enumerate(covs):
+        got = ah[10, 11 + i * 8]
+        assert abs(got - c) < 0.06, f"覆蓋率 {c} 的髮絲解成 {got:.3f}"
+    assert ah[10, 0] == 0.0, "純幕沒被清成全透明"
+
+    # 第三色:純藍幕。舊版寫死通道優勢,藍會掉進洋紅那一支算成 0 分,整張原封不動。
+    blue = np.zeros((60, 60, 3), np.uint8)
+    blue[:] = (0, 0, 255)
+    blue[disc] = (200, 40, 40)
+    blue[28:32, 28:32] = (255, 255, 255)     # 被包住的非 key 色小物,要留住
+    blue[40:46, 26:34] = (0, 0, 255)         # 被包住的純 key 色縫隙,要清掉
+    Image.fromarray(blue).save("/tmp/_cut_blue.png")
+    key_out("/tmp/_cut_blue.png", "/tmp/_cut_blue_out.png", key="#0000FF", feather=0, band=2)
+    ab = np.array(Image.open("/tmp/_cut_blue_out.png"))
+    assert ab[0, 0, 3] == 0, "藍幕沒被去掉"
+    assert ab[30, 20, 3] == 255, "藍幕下主體被吃掉"
+    assert ab[30, 30, 3] == 255, "藍幕下被包住的小物沒保住"
+    assert ab[43, 30, 3] == 0, "藍幕下被包住的縫隙沒清掉"
+
+    # 沒有色度的 key 色(黑、白、灰)要明確擋下,不可以安靜地什麼都不做
+    for dead in ["#000000", "#FFFFFF", "#808080"]:
+        try:
+            key_out("/tmp/_cut_in.png", "/tmp/_cut_dead.png", key=dead)
+            raise AssertionError(f"{dead} 應被擋下")
+        except SystemExit as e:
+            assert "沒有色度" in str(e), e
 
     rep = check("/tmp/_cut_out.png", key="green")
     assert rep["四角全透明"] and rep["殘留色邊 px"] == 0, rep
