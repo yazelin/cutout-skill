@@ -153,11 +153,21 @@ def key_out(path, out, key="auto", fuzz=12.0, feather=0.6, erode=0, band=2,
         # 但主體縫隙間露出來的一小塊背景也符合「不連邊界又夠小」,補回去就變成
         # 一塊沒去乾淨的色斑(實測:披風縫隙 1647 px 的純綠被留下來)。
         # 所以補之前先看它的顏色:夠純的 key 色就不補,不管多小。
-        mean = ndimage.mean(score, lab, range(1, n + 1))
-        restore = [i + 1 for i in range(n)
-                   if i + 1 not in border and sizes[i] < limit and mean[i] < sp * 0.5]
+        # 判準用整塊的最大值,不是平均。有陰影的窄縫裡暗幕色與純幕色混在一起,
+        # 平均會被暗的那半拉下來,整塊就被當成「同色小物」補回不透明
+        # (實測:關羽手與刀桿之間的縫隙,暗藍 0.41 混純藍 0.95,平均落在 0.5 以下,
+        #  114 px 的藍被留在腰間)。只要塊裡有任何一顆是夠純的幕色,那就是縫隙露出的背景。
+        peak = ndimage.maximum(score, lab, range(1, n + 1))
+        inner = [i + 1 for i in range(n) if i + 1 not in border]
+        restore = [i for i in inner if sizes[i - 1] < limit and peak[i - 1] < sp * 0.5]
         if restore:
             alpha = np.where(np.isin(lab, restore), 255.0, alpha)
+        # 塊裡有夠純的幕色 = 縫隙露出的背景。光是「不補回不透明」還不夠,
+        # 覆蓋率模型會給那些暗幕色像素半透明,結果是一團半透明的色斑。整塊清掉。
+        # 門檻放到 sp*0.3,縫隙邊緣真正的半覆蓋像素還是留著柔邊。
+        gaps = [i for i in inner if peak[i - 1] >= sp * 0.5]
+        if gaps:
+            alpha = np.where(np.isin(lab, gaps) & (score >= sp * 0.3), 0.0, alpha)
 
     if erode:
         alpha = np.where(ndimage.binary_erosion(alpha > 0, iterations=erode), alpha, 0.0)
@@ -267,6 +277,18 @@ def demo():
     assert a2[43, 30, 3] == 0, "主體縫隙裡的 key 色沒被清掉"
     assert a2[30, 30, 3] == 255, "清縫隙時把眼白也清掉了"
     assert a[30, 20, 3] == 255 and tuple(a[30, 20, :3]) == (200, 40, 40), "主體中心應原封不動"
+
+    # 有陰影的窄縫:暗幕色與純幕色混在一起,平均分數會落在門檻以下,
+    # 但只要有一顆夠純就是背景,整塊都要清掉。
+    img3 = img.copy()
+    img3[34:40, 22:28] = (0, 90, 0)          # 陰影裡的暗綠(整塊要完全落在圓盤內才算被包住)
+    img3[34:40, 28:34] = (0, 255, 0)         # 同一塊裡的純綠
+    Image.fromarray(img3).save("/tmp/_cut_in3.png")
+    key_out("/tmp/_cut_in3.png", "/tmp/_cut_out3.png", key="auto", feather=0, band=2)
+    a3 = np.array(Image.open("/tmp/_cut_out3.png"))
+    assert a3[36, 24, 3] == 0, "縫隙裡的暗幕色沒清掉(平均分數被拉低,整塊被當成同色小物補回去)"
+    assert a3[36, 31, 3] == 0, "縫隙裡的純幕色沒清掉"
+    assert a3[30, 30, 3] == 255, "清縫隙時把眼白也清掉了"
 
     # despill 反向對照:綠汙染的邊緣像素修完不得偏青(g>=b 且 r>=g)
     band = np.ones((1, 1), bool)
